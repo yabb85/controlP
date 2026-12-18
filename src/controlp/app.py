@@ -1,3 +1,4 @@
+from jnius import autoclass, PythonJavaClass, java_method
 from kivy.clock import Clock
 from kivy.config import Config
 from kivy.core.window import Window
@@ -14,6 +15,20 @@ from .controllers import InputController, TopController, HomeController, Explore
 from .models import TopModel, HomeModel, ExploreModel, PlayModel, InputModel, AmplifierModel, CDPlayerModel, BottomModel
 from .views import InputView, HomeView, ExploreView, PlayView, OtherDevicesView
 from .pioneer import Pioneer
+
+
+class _BackCallback(PythonJavaClass):
+    __javainterfaces__ = ['android/window/OnBackInvokedCallback']
+    __javacontext__ = 'app'
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+
+    @java_method('()V')
+    def onBackInvoked(self):
+        # appelé dans le thread Java : repasser dans le thread Kivy
+        Clock.schedule_once(self.app.handle_back_from_system, 0)
 
 
 class ControlPApp(MDApp):
@@ -109,6 +124,39 @@ class ControlPApp(MDApp):
                 'cd_player': False,
             }
         )
+
+    def on_start(self):
+        self._last_back = 0.0
+        Window.bind(on_keyboard=self._filter_back)
+        self.register_back_callback()
+
+    def _filter_back(self, window, key, *args):
+        if key != 27:
+            return False
+        now = time.monotonic()
+        if now - self._last_back < 0.5:
+            # déjà traité par l'autre source : on consomme
+            return True
+        self._last_back = now
+        return False
+
+    def register_back_callback(self):
+        sdk = int(autoclass('android.os.Build$VERSION').SDK_INT)
+        if sdk < 33:
+            return
+        activity = autoclass('org.kivy.android.PythonActivity').mActivity
+        self._back_cb = _BackCallback(self)  # garder une référence
+        # PRIORITY_DEFAULT = 0
+        activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, self._back_cb)
+
+    def handle_back_from_system(self, dt):
+        if self.sm.current != 'home':
+            # les vues gèrent déjà leur retour via on_keyboard
+            Window.dispatch('on_keyboard', 27, 0, None, [])
+        else:
+            self._last_back = time.monotonic()
+            # rien à faire dans l'écran d'accueil : mettre l'app en arrière-plan
+            autoclass('org.kivy.android.PythonActivity').mActivity.moveTaskToBack(True)
 
     def back_screen(self):
         self.set_screen(self.previous_view)

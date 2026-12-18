@@ -200,6 +200,8 @@ class Pioneer(object):
                 # self.power_status()
                 LOGGER.error(f'ControlP Connection failed {err}\n', '-'*50, '*'*50)
                 self._reconnect()
+            except:
+                self._reconnect()
             return response
 
     def _read(self, timeout=None, exception=False):
