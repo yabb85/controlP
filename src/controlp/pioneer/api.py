@@ -1,9 +1,12 @@
+import traceback
 from logging import getLogger
+from operator import truediv
 from re import match as re_match
-from socket import AF_INET, SOCK_STREAM, socket
+from re import search as re_search
+from socket import AF_INET, SOCK_STREAM, MsgFlag, socket
 from socket import timeout as exception_timeout
 from threading import RLock
-from time import sleep
+from time import monotonic, sleep
 
 """
 Module to communicate with Pioneer N-50A
@@ -143,6 +146,8 @@ Track:
 
 """
 
+SOCKET_TIMEOUT = 5
+RECV_SIZE = 65536
 LOGGER = getLogger(__name__)
 log_debug = LOGGER.debug
 
@@ -156,92 +161,141 @@ class Pioneer(object):
         super(Pioneer, self).__init__()
         self.ip = ip
         self.port = port
-        self.socket = False
-        self._connect()
+        self.socket = None
         self.locker = RLock()
         self.power = False
+        self._reconnecting = False
+        self._connect()
 
     def close(self):
         """
         Close connection
         """
-        if self.socket:
-            self.socket.close()
+        with self.locker:
+            if self.socket:
+                try:
+                    self.socket.close()
+                except OSError:
+                    pass
+            self.socket = None
 
     def _connect(self):
         """
         open e new socket to send command and receive status
         """
-        self.socket = socket(AF_INET, SOCK_STREAM)
-        # self.socket.setblocking(False)
-        self.socket.connect((self.ip, self.port))
+        with self.locker:
+            if not self.socket:
+                sock = socket(AF_INET, SOCK_STREAM)
+                sock.settimeout(SOCKET_TIMEOUT)
+                # sock.setblocking(False)
+                sock.connect((self.ip, self.port))
+                self.socket = sock
 
-    def _reconnect(self):
-        self.close()
-        self._connect()
-        self.power_status()
+    def connect(self) -> bool:
+        """
+        connect without raising exception, return True for success
+        """
+        with self.locker:
+            self.close()
+            try:
+                self._connect()
+                return True
+            except OSError as err:
+                LOGGER.error(f'ControlP connection failed: {err}')
+                self.socket = None
+                return False
 
-    def _send_command(self, command: str, rep_flag=True):
+    def _reconnect(self) -> bool:
+        with self.locker:
+            if self._reconnecting:
+                return False
+            self._reconnecting = True
+            try:
+                if self.connect():
+                    self.power_status()
+                return self.socket is not None
+            finally:
+                self._reconnecting = False
+
+    def _send_command(self, command: str, rep_flag=True) -> str:
         """
         Send command on opened socket
         """
         # log_debug('_send_command')
         with self.locker:
-            response = None
+            if not self.socket and not self._reconnect():
+                return ''
+            response = ''
             formatted = u'{command}\r'.format(command=command)
             # log_debug(f'formatted command: {formatted}')
             try:
                 self.socket.send(formatted.encode('utf-8'))
                 if rep_flag:
                     response = self._read()
-            except BrokenPipeError as err:
-                # self.close()
-                # self._connect()
-                # self.power_status()
-                LOGGER.error(f'ControlP Connection failed {err}\n', '-'*50, '*'*50)
+            except exception_timeout as err:
+                LOGGER.error(f'ControlP Connection failed {err}\n')
                 self._reconnect()
-            except:
+            except ConnectionResetError as err:
+                LOGGER.error(f'ControlP Connection failed {err}\n')
+                self._reconnect()
+            except BrokenPipeError as err:
+                LOGGER.error(f'ControlP Connection failed {err}\n')
+                self._reconnect()
+            except OSError as err:
+                LOGGER.error(f'ControlP send failed {err}\n')
                 self._reconnect()
             return response
 
-    def _read(self, timeout=None, exception=False):
+    def _read(self, timeout=None, exception=False) -> str:
         """
         read status returned by player
         """
         # log_debug('_read')
-        response = None
+        response:str = ''
         with self.locker:
-            save_timeout = self.socket.gettimeout()
-            if timeout:
-                self.socket.settimeout(timeout)
-            try:
-                response = self.socket.recv(99999999)
-                response = response.decode('utf-8')
-                # log_debug('_read: response: {}'.format(response))
-                # log_debug(f'_read: reponse size: {len(response)}')
-            except ConnectionAbortedError as err:
-                LOGGER.error(f'ControlP Connection failed {err}\n', '-'*50, '*'*50)
-                self._reconnect()
-            except exception_timeout as socket_timeout:
+            if not self.socket and not self._reconnect():
                 if exception:
-                    raise
-            finally:
-                self.socket.settimeout(save_timeout)
-            return response
+                    raise ConnectionResetError('not connected')
+            else:
+                save_timeout = self.socket.gettimeout()
+                if timeout:
+                    self.socket.settimeout(timeout)
+                try:
+                    msg = self.socket.recv(RECV_SIZE)
+                    response = msg.decode('utf-8')
+                    # log_debug('_read: response: {}'.format(response))
+                    # log_debug(f'_read: reponse size: {len(response)}')
+                except ConnectionAbortedError as err:
+                    LOGGER.error(f'ControlP Connection failed {err}\n')
+                    self._reconnect()
+                except exception_timeout as socket_timeout:
+                    if exception:
+                        raise
+                except OSError as err:
+                    LOGGER.error(f'ControlP read failed: {err}')
+                    self.close()
+                    if exception:
+                        raise
+                finally:
+                    try:
+                        self.socket.settimeout(save_timeout)
+                    except OSError:
+                        pass
+        return response
 
-    def _clean_buffer(self, timeout=0.3):
+    def _clean_buffer(self, timeout=0.3, max_duration=1):
         """
         clean socket buffer to remove old status
         """
         with self.locker:
-            self.socket.settimeout(timeout)
+            if not self.socket:
+                return
             try:
-                while True:
-                    self._read(exception=True)
-            except exception_timeout as socket_timeout:
+                deadline = monotonic() + max_duration
+                while monotonic() < deadline:
+                    self._read(timeout=timeout, exception=True)
+            except OSError:
                 pass
-            finally:
-                self.socket.settimeout(None)
 
     def power_on(self):
         """
@@ -280,11 +334,12 @@ class Pioneer(object):
         """
         Return code of current input selected by network player
         """
-        response = self._send_command('?F')
-        try:
-            return int(response[2:])
-        except:
-            return self.input_status()
+        for _ in range(3):
+            response = self._send_command('?F')
+            match = re_search(r'FN(\d+)', response)
+            if match:
+                return int(match.group(1))
+        return None
 
     def input_status_pretty(self):
         """
@@ -312,15 +367,18 @@ class Pioneer(object):
             status = 'ipod/usb rear'
         return status
 
-    def screen_status(self):
+    def screen_status(self, max_duration=5) -> dict:
         """
         """
         if not self.power:
-            return
+            return {}
         self._clean_buffer()
         response = self._send_command('?GAP')
         result = self.parse_menu_response(response)
+        deadline = monotonic() + max_duration
         while 'nb_lines' not in result or 'lines' not in result or len(result['lines']) < result['nb_lines']:
+            if not self.socket or monotonic() > deadline:
+                return {}
             sleep(0.1)
             response += self._read()
             result.update(self.parse_menu_response(response))
@@ -335,18 +393,21 @@ class Pioneer(object):
         response = self._send_command('?GIC')
         return self.parse_image_response(response)
 
-    def directory_status(self, begin: int, size: int):
+    def directory_status(self, begin: int, size: int, max_duration=5) -> dict:
         if not self.power:
-            return
+            return {}
         response = self._send_command('?GIA{:05d}{:05d}'.format(begin,begin + size - 1))
         status = self.parse_directory_response(response)
+        deadline = monotonic() + max_duration
         while len(status) < size:
+            if not self.socket or monotonic() > deadline:
+                break
             sleep(0.1)
             response = self._read()
             status.update(self.parse_directory_response(response))
         return status
 
-    def parse_menu_response(self, response: str):
+    def parse_menu_response(self, response: str) -> dict:
         """
         Read response and extract all informations, number of lines and information of each lines
         """
@@ -528,37 +589,37 @@ class Pioneer(object):
         if the network player is connected to amplificator
         this command can power on/off the cd player
         """
-        self.send_command('0A21CFFFFROI')
+        self._send_command('0A21CFFFFROI')
 
     def cd_player_previous(self):
         """
         Play previous track on cd player
         """
-        self.send_command('0A211FFFFROI')
+        self._send_command('0A211FFFFROI')
 
     def cd_player_play(self):
         """
         Play music on cd player
         """
-        self.send_command('0A217FFFFROI')
+        self._send_command('0A217FFFFROI')
 
     def cd_player_next(self):
         """
         Play next track on cd player
         """
-        self.send_command('0A210FFFFROI')
+        self._send_command('0A210FFFFROI')
 
     def cd_player_stop(self):
         """
         Stop music on cd player
         """
-        self.send_command('0A216FFFFROI')
+        self._send_command('0A216FFFFROI')
 
     def cd_player_pause(self):
         """
         Pause current track on cd player
         """
-        self.send_command('0A218FFFFROI')
+        self._send_command('0A218FFFFROI')
 
 
 def main():

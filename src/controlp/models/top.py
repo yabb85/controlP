@@ -4,7 +4,7 @@ from .utils import DeviceDescription
 class TopModel:
     observers: list = []
     device: DeviceDescription|None = None
-    power_status: bool = False
+    power_status: str = ''
     screen_type: str|None = None
     image_status: str|None = None
     lines: list = []

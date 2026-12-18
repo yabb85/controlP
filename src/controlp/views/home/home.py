@@ -34,15 +34,15 @@ class HomeView(MDScreen):
         self.model_is_changed()
         self.model.add_observer(self)
 
-    def android_back_click(self, window, key, *args):
-        if key == 27:
-            return True
+    # def android_back_click(self, window, key, *args):
+        # if key == 27:
+            # return True
 
-    def on_enter(self):
-        Window.bind(on_keyboard=self.android_back_click)
+    # def on_enter(self):
+        # Window.bind(on_keyboard=self.android_back_click)
 
-    def on_leave(self):
-        Window.unbind(on_keyboard=self.android_back_click)
+    # def on_leave(self):
+        # Window.unbind(on_keyboard=self.android_back_click)
 
     def choose(self, name: str):
         self.controller.choose(name)

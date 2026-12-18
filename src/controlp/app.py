@@ -1,38 +1,45 @@
-from jnius import autoclass, PythonJavaClass, java_method
-from kivy.clock import Clock
 from kivy.config import Config
+Config.set('kivy', 'exit_on_escape', '0')
+
+from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.properties import StringProperty
-from kivy.utils import platform
 from kivymd.app import MDApp
 from kivymd.uix.boxlayout import MDBoxLayout
-from kivymd.uix.card import MDCard
-from kivymd.uix.navigationdrawer import MDNavigationLayout
-from kivymd.uix.screen import MDScreen
 from kivymd.uix.screenmanager import MDScreenManager
 
-from .controllers import InputController, TopController, HomeController, ExploreController, PlayController, AmplifierController, CDPlayerController, BottomController
-from .models import TopModel, HomeModel, ExploreModel, PlayModel, InputModel, AmplifierModel, CDPlayerModel, BottomModel
-from .views import InputView, HomeView, ExploreView, PlayView, OtherDevicesView
+from .android_back import install_back_handler
+from .controllers import (
+    AmplifierController,
+    BottomController,
+    CDPlayerController,
+    ExploreController,
+    HomeController,
+    InputController,
+    PlayController,
+    TopController,
+)
+from .models import (
+    AmplifierModel,
+    BottomModel,
+    CDPlayerModel,
+    ExploreModel,
+    HomeModel,
+    InputModel,
+    PlayModel,
+    TopModel,
+)
+from .network import NetworkService
 from .pioneer import Pioneer
-
-
-class _BackCallback(PythonJavaClass):
-    __javainterfaces__ = ['android/window/OnBackInvokedCallback']
-    __javacontext__ = 'app'
-
-    def __init__(self, app):
-        super().__init__()
-        self.app = app
-
-    @java_method('()V')
-    def onBackInvoked(self):
-        # appelé dans le thread Java : repasser dans le thread Kivy
-        Clock.schedule_once(self.app.handle_back_from_system, 0)
+from .views import (
+    ExploreView,
+    HomeView,
+    InputView,
+    OtherDevicesView,
+    PlayView,
+)
 
 
 class ControlPApp(MDApp):
-    network_player: Pioneer|None = None
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -44,6 +51,8 @@ class ControlPApp(MDApp):
         self.amplifier_model = AmplifierModel()
         self.cd_player_model = CDPlayerModel()
         self.bottom_model = BottomModel()
+        self.net = NetworkService()
+        # self.net.bind(connected=self.on_connected)
 
         self.home_controller = HomeController(self, self.home_model, self.top_model, self.input_model)
         self.input_controller = InputController(self, self.input_model)
@@ -94,6 +103,8 @@ class ControlPApp(MDApp):
         self.previous_view = None
 
     def build(self):
+        Window.bind(on_keyboard=self.on_keyboard)   # Android < 13 / desktop
+        install_back_handler(self.on_back)      # Android 13+
         self.theme_cls.theme_style = "Dark"
         # self.theme_cls.primary_palette = "Olive"
         self.theme_cls.primary_palette = "Darkorange"
@@ -117,6 +128,20 @@ class ControlPApp(MDApp):
         Clock.schedule_once(lambda dt: self.apply_insets(), 1)
         return self.root_box
 
+    def on_keyboard(self, window, key, scancode, codepoint, modifiers):
+        handled = False
+        if key == 27:  # Android back button / Escape
+            handled = self.on_back()
+        return handled
+
+    def on_back(self) -> bool:
+        handler = getattr(self.sm.current_screen, 'on_back', None)
+        if handler:
+            handler()
+        else:
+            self.back_screen()
+        return True
+
     def build_config(self, config):
         config.setdefaults('pioneer',
             {
@@ -125,41 +150,9 @@ class ControlPApp(MDApp):
             }
         )
 
-    def on_start(self):
-        self._last_back = 0.0
-        Window.bind(on_keyboard=self._filter_back)
-        self.register_back_callback()
-
-    def _filter_back(self, window, key, *args):
-        if key != 27:
-            return False
-        now = time.monotonic()
-        if now - self._last_back < 0.5:
-            # déjà traité par l'autre source : on consomme
-            return True
-        self._last_back = now
-        return False
-
-    def register_back_callback(self):
-        sdk = int(autoclass('android.os.Build$VERSION').SDK_INT)
-        if sdk < 33:
-            return
-        activity = autoclass('org.kivy.android.PythonActivity').mActivity
-        self._back_cb = _BackCallback(self)  # garder une référence
-        # PRIORITY_DEFAULT = 0
-        activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, self._back_cb)
-
-    def handle_back_from_system(self, dt):
-        if self.sm.current != 'home':
-            # les vues gèrent déjà leur retour via on_keyboard
-            Window.dispatch('on_keyboard', 27, 0, None, [])
-        else:
-            self._last_back = time.monotonic()
-            # rien à faire dans l'écran d'accueil : mettre l'app en arrière-plan
-            autoclass('org.kivy.android.PythonActivity').mActivity.moveTaskToBack(True)
-
     def back_screen(self):
-        self.set_screen(self.previous_view)
+        if self.previous_view and self.previous_view != self.sm.current:
+            self.set_screen(self.previous_view)
 
     def set_previous(self, previous):
         self.previous_view = previous
@@ -168,16 +161,41 @@ class ControlPApp(MDApp):
         self.sm.current = view_name
         # self.sm.current = 'list'
 
-    def set_network_player(self, network_player):
-        self.network_player = network_player
+    def set_network_player(self, host, port):
+        # self.network_player = network_player
+        self.net.open(lambda: Pioneer(host, port))
 
     def apply_insets(self) -> None:
         # read the system bar insets (px); pad the root box by them when they are readable
         ins = read_insets()
-        top, bottom, left, right = ins if ins is not None else ('n/a',) * 4
-        applied = ins is not None
-        if applied:
+        if ins is not None:
+            top, bottom, left, right = ins
             self.root_box.padding = [left, top, right, bottom]  # Kivy padding = left, top, right, bottom
+
+    def on_pause(self):
+        # try:
+            # if self.network_player is not None:
+                # self.network_player.close()
+        # except Exception as e:  # noqa: BLE001
+            # print('on_pause close error', repr(e))
+        # return True  # keep the app alive instead of stopping it
+        self.play_controller.stop_clock()
+        self.net.close()
+        return True
+
+    def on_resume(self):
+        # Android: reconnect after sleep and reapply insets (window may have been recreated)
+        # Clock.schedule_once(lambda dt: self.reconnect(), 0.5)
+        # Clock.schedule_once(lambda dt: self.apply_insets(), 0.5)
+        Clock.schedule_once(lambda dt: self.net.reconnect(), 0.5)
+        Clock.schedule_once(lambda df: self.play_controller.start_clock(), 0.6)
+
+    def on_stop(self):
+        self.net.stop()
+
+    def on_connected(self, service, value):
+        if not value and service.error:
+            self.set_screen('home')
 
 
 def read_insets():

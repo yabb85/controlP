@@ -38,5 +38,4 @@ class PlayView(MDScreen):
             self.play_controller.back_screen()
             return True
 
-
 Builder.load_file(str(Path(__file__).parent.joinpath('play.kv')))
